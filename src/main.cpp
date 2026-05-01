@@ -1,11 +1,34 @@
-#include <M5StickCPlus.h>
+/*
+ * M5Cardputer 功能降级说明
+ * ========================
+ * 以下 M5StickC Plus 原有功能在 M5Cardputer 上不可用或已降级：
+ *
+ * [不可用]
+ *   - 摇晃触发 dizzy     无 IMU 加速度计
+ *   - 翻面自动打盹        无 IMU 加速度计
+ *   - 屏幕横竖屏自动旋转  无 IMU 加速度计
+ *   - LED 提示灯          无独立 LED
+ *   - 电池电流显示        ADC 无法测量电流
+ *   - 芯片温度显示        无 AXP192 PMU
+ *   - 电源键短按关屏      无 AXP192 按键检测
+ *
+ * [降级]
+ *   - 时钟显示            ESP32 系统时间，断电后丢失，需 BLE 重新同步
+ *   - 电池电压/电量       ADC 读取，精度低于 AXP192
+ *   - 充电状态检测        M5Unified API，可能返回 unknown
+ *   - 蜂鸣器音效          Speaker 替代 Beep，音色不同
+ *   - 按键输入            Enter=BtnA, Tab=BtnB, Fn+Backspace=关屏
+ *   - 设置项              移除 "led" 和 "clock rot"
+ */
+
+#include <M5Cardputer.h>
 #include <LittleFS.h>
 #include <stdarg.h>
 #include "ble_bridge.h"
 #include "data.h"
 #include "buddy.h"
 
-TFT_eSprite spr = TFT_eSprite(&M5.Lcd);
+TFT_eSprite spr = TFT_eSprite(&M5Cardputer.Display);
 
 // Advertise as "Claude-XXXX" (last two BT MAC bytes) so multiple sticks
 // in one room are distinguishable in the desktop picker. Name persists in
@@ -23,7 +46,6 @@ static void startBt() {
 const int W = 135, H = 240;
 const int CX = W / 2;
 const int CY_BASE = 120;
-const int LED_PIN = 10;          // red LED, active-low
 
 // Colors used across multiple UI surfaces
 const uint16_t HOT   = 0xFA20;   // red-orange: warnings, impatience, deny
@@ -37,7 +59,6 @@ PersonaState baseState   = P_SLEEP;
 PersonaState activeState = P_SLEEP;
 uint32_t     oneShotUntil = 0;
 uint32_t     lastShakeCheck = 0;
-float        accelBaseline = 1.0f;
 unsigned long t = 0;
 
 // Menu
@@ -87,19 +108,39 @@ bool     napping = false;
 uint32_t napStartMs = 0;
 uint32_t promptArrivedMs = 0;
 
-// Face-down = Z-axis dominant and negative. Debounced so a toss doesn't count.
-static bool isFaceDown() {
-  float ax, ay, az;
-  M5.Imu.getAccelData(&ax, &ay, &az);
-  return az < -0.7f && fabsf(ax) < 0.4f && fabsf(ay) < 0.4f;
+// Virtual button layer mapping keyboard keys to BtnA/BtnB
+static bool btnAState, prevBtnAState, btnBState, prevBtnBState;
+static uint32_t btnAPressStart;
+
+static void kbUpdate() {
+  M5Cardputer.Keyboard.updateKeysState();
+  prevBtnAState = btnAState;
+  prevBtnBState = btnBState;
+  btnAState = M5Cardputer.Keyboard.isKeyPressed(KEY_ENTER);
+  btnBState = M5Cardputer.Keyboard.isKeyPressed(KEY_TAB);
+  if (btnAState && !prevBtnAState) btnAPressStart = millis();
 }
 
-static void applyBrightness() { M5.Axp.ScreenBreath(20 + brightLevel * 20); }
+inline bool btnAIsPressed()        { return btnAState; }
+inline bool btnBIsPressed()        { return btnBState; }
+inline bool btnAWasReleased()      { return !btnAState && prevBtnAState; }
+inline bool btnAPressedFor(uint32_t ms) { return btnAState && (millis() - btnAPressStart) >= ms; }
+inline bool btnBWasPressed()       { return btnBState && !prevBtnBState; }
+
+// Face-down = Z-axis dominant and negative. Debounced so a toss doesn't count.
+static bool isFaceDown() {
+  return false;  // no IMU on M5Cardputer
+}
+
+static void applyBrightness() {
+  // M5GFX setBrightness range is 0-255, old ScreenBreath was 20-100
+  M5Cardputer.Display.setBrightness(map(20 + brightLevel * 20, 20, 100, 51, 255));
+}
 
 static void wake() {
   lastInteractMs = millis();
   if (screenOff) {
-    M5.Axp.SetLDO2(true);
+    applyBrightness();
     applyBrightness();
     screenOff = false;
     wakeTransitionUntil = millis() + 12000;
@@ -109,7 +150,7 @@ static void wake() {
 bool     responseSent = false;
 
 static void beep(uint16_t freq, uint16_t dur) {
-  if (settings().sound) M5.Beep.tone(freq, dur);
+  if (settings().sound) M5Cardputer.Speaker.tone(freq, dur);
 }
 
 static void sendCmd(const char* json) {
@@ -139,8 +180,8 @@ const uint8_t MENU_N = 6;
 
 bool    settingsOpen = false;
 uint8_t settingsSel  = 0;
-const char* settingsItems[] = { "brightness", "sound", "bluetooth", "wifi", "led", "transcript", "clock rot", "ascii pet", "reset", "back" };
-const uint8_t SETTINGS_N = 10;
+const char* settingsItems[] = { "brightness", "sound", "bluetooth", "wifi", "transcript", "ascii pet", "reset", "back" };
+const uint8_t SETTINGS_N = 8;
 
 bool    resetOpen = false;
 uint8_t resetSel  = 0;
@@ -165,12 +206,10 @@ static void applySetting(uint8_t idx) {
       s.bt = !s.bt;
       break;
     case 3: s.wifi = !s.wifi; break;   // stored only — no WiFi stack linked
-    case 4: s.led = !s.led; break;
-    case 5: s.hud = !s.hud; break;
-    case 6: s.clockRot = (s.clockRot + 1) % 3; break;
-    case 7: nextPet(); return;
-    case 8: resetOpen = true; resetSel = 0; resetConfirmIdx = 0xFF; return;
-    case 9: settingsOpen = false; characterInvalidate(); return;
+    case 4: s.hud = !s.hud; break;
+    case 5: nextPet(); return;
+    case 6: resetOpen = true; resetSel = 0; resetConfirmIdx = 0xFF; return;
+    case 7: settingsOpen = false; characterInvalidate(); return;
   }
   settingsSave();
 }
@@ -256,7 +295,7 @@ static void drawSettings() {
   spr.drawRoundRect(mx, my, mw, mh, 4, p.textDim);
   spr.setTextSize(1);
   Settings& s = settings();
-  bool vals[] = { s.sound, s.bt, s.wifi, s.led, s.hud };
+  bool vals[] = { s.sound, s.bt, s.wifi, s.hud };
   for (int i = 0; i < SETTINGS_N; i++) {
     bool sel = (i == settingsSel);
     spr.setTextColor(sel ? p.text : p.textDim, PANEL);
@@ -267,13 +306,10 @@ static void drawSettings() {
     spr.setTextColor(p.textDim, PANEL);
     if (i == 0) {
       spr.printf("%u/4", brightLevel);
-    } else if (i >= 1 && i <= 5) {
+    } else if (i >= 1 && i <= 4) {
       spr.setTextColor(vals[i-1] ? GREEN : p.textDim, PANEL);
       spr.print(vals[i-1] ? " on" : "off");
-    } else if (i == 6) {
-      static const char* const RN[] = { "auto", "port", "land" };
-      spr.print(RN[s.clockRot]);
-    } else if (i == 7) {
+    } else if (i == 5) {
       uint8_t total = buddySpeciesCount() + (gifAvailable ? 1 : 0);
       uint8_t pos   = buddyMode ? buddySpeciesIdx() + 1 : total;
       spr.printf("%u/%u", pos, total);
@@ -305,7 +341,7 @@ static void drawReset() {
 void menuConfirm() {
   switch (menuSel) {
     case 0: settingsOpen = true; menuOpen = false; settingsSel = 0; break;
-    case 1: M5.Axp.PowerOff(); break;
+    case 1: M5Cardputer.Power.powerOff(); break;
     case 2:
     case 3:
       menuOpen = false;
@@ -341,14 +377,14 @@ void drawMenu() {
 // on its side. Signed counter for hysteresis on both transitions — same
 // pattern as face-down nap.
 //   0 = portrait (sprite path, pet sleeps underneath)
-//   1 = landscape, BtnA-side down (M5.Lcd rotation 1)
-//   3 = landscape, USB-side down (M5.Lcd rotation 3)
+//   1 = landscape, BtnA-side down (M5Cardputer.Lcd rotation 1)
+//   3 = landscape, USB-side down (M5Cardputer.Lcd rotation 3)
 static uint8_t clockOrient   = 0;
 static int8_t  orientFrames  = 0;
 static uint8_t paintedOrient = 0;
-// RTC and IMU share an I2C bus. Reading the RTC at 60fps starves the IMU
-// reads in clockUpdateOrient — orientation detection gets noisy. Cache the
-// time once per second; mood logic and drawClock both read from here.
+// Cached clock values (from ESP32 system time, not a hardware RTC)
+struct RTC_TimeTypeDef { uint8_t Hours, Minutes, Seconds; };
+struct RTC_DateTypeDef { uint8_t WeekDay, Month, Date; uint16_t Year; };
 static RTC_TimeTypeDef _clkTm;
 static RTC_DateTypeDef _clkDt;
 uint32_t               _clkLastRead = 0;   // zeroed by data.h on time-sync
@@ -356,48 +392,23 @@ static bool            _onUsb       = false;
 static void clockRefreshRtc() {
   if (millis() - _clkLastRead < 1000) return;
   _clkLastRead = millis();
-  _onUsb = M5.Axp.GetVBusVoltage() > 4.0f;
-  M5.Rtc.GetTime(&_clkTm);
-  M5.Rtc.GetDate(&_clkDt);
+  _onUsb = M5Cardputer.Power.isCharging() != m5::Power_Class::is_discharging;
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  _clkTm.Hours = lt.tm_hour;
+  _clkTm.Minutes = lt.tm_min;
+  _clkTm.Seconds = lt.tm_sec;
+  _clkDt.WeekDay = lt.tm_wday;
+  _clkDt.Month = lt.tm_mon + 1;
+  _clkDt.Date = lt.tm_mday;
+  _clkDt.Year = lt.tm_year + 1900;
 }
 
 static void clockUpdateOrient() {
-  float ax, ay, az;
-  M5.Imu.getAccelData(&ax, &ay, &az);
-  uint8_t lock = settings().clockRot;
-  if (lock == 1) { clockOrient = 0; return; }
-  if (lock == 2) {
-    // Locked landscape: never drop to 0, but still pick 1 vs 3 from
-    // gravity so the cradle works either way up. Need a strong tilt
-    // for the 1↔3 swap so handling jitter doesn't flip it; otherwise
-    // hold whatever we last had (or 1 from boot).
-    if (clockOrient == 0) clockOrient = (ax >= 0) ? 1 : 3;
-    if      (ax >  0.5f && clockOrient != 1) clockOrient = 1;
-    else if (ax < -0.5f && clockOrient != 3) clockOrient = 3;
-    return;
-  }
-  // Dual threshold: strict to enter (must be clearly sideways), loose to
-  // stay (tolerate ~65° of tilt). With one shared threshold a slight lean
-  // while sitting on the long edge puts ax right at the boundary and the
-  // counter ratchets down in ~half a second.
-  bool side = (clockOrient == 0)
-    ? fabsf(ax) > 0.7f && fabsf(ay) < 0.5f && fabsf(az) < 0.5f
-    : fabsf(ax) > 0.4f;
-  if (side) { if (orientFrames < 20) orientFrames++; }
-  else      { if (orientFrames > -10) orientFrames--; }
-  if (clockOrient == 0 && orientFrames >= 15) {
-    clockOrient = (ax > 0) ? 1 : 3;
-  } else if (clockOrient != 0 && orientFrames <= -8) {
-    clockOrient = 0;
-  } else if (clockOrient != 0 && side) {
-    // Direct 1↔3: a fast flip keeps |ax|>0.7 (just changes sign), so
-    // `side` never drops and the exit-via-0 path can't fire. Watch for
-    // ax sign disagreeing with the stored orientation.
-    static int8_t swapFrames = 0;
-    uint8_t want = (ax > 0) ? 1 : 3;
-    if (want != clockOrient) { if (++swapFrames >= 8) { clockOrient = want; swapFrames = 0; } }
-    else swapFrames = 0;
-  }
+  // No IMU on M5Cardputer — always portrait. Lock setting is still stored
+  // but has no effect; landscape modes require gravity sensing.
+  clockOrient = 0;
 }
 
 // Clock face: shown when charging on USB with nothing else going on.
@@ -432,10 +443,10 @@ static void drawClock() {
   // Landscape: 240×135 direct-to-LCD. Full fill only on entry; after that
   // text glyph bg cells repaint themselves and the pet box (small, ~90×50)
   // gets a fillRect each pet tick — small enough not to tear.
-  M5.Lcd.setRotation(clockOrient);
+  M5Cardputer.Lcd.setRotation(clockOrient);
   static uint8_t lastSec = 0xFF;
   bool repaint = paintedOrient != clockOrient;
-  if (repaint) { M5.Lcd.fillScreen(p.bg); paintedOrient = clockOrient; lastSec = 0xFF; }
+  if (repaint) { M5Cardputer.Lcd.fillScreen(p.bg); paintedOrient = clockOrient; lastSec = 0xFF; }
 
   // Seconds tick at 1Hz; redrawing 3 strings at 60fps is 180 SPI ops/sec
   // for nothing. Gate on the second changing (or full repaint).
@@ -443,12 +454,12 @@ static void drawClock() {
     lastSec = _clkTm.Seconds;
     char wdl[12]; snprintf(wdl, sizeof(wdl), "%s %s %02u", DOW[clockDow()], MON[mi], _clkDt.Date);
     char ssl[3]; snprintf(ssl, sizeof(ssl), "%02u", _clkTm.Seconds);
-    M5.Lcd.setTextDatum(MC_DATUM);
-    M5.Lcd.setTextSize(3); M5.Lcd.setTextColor(p.text, p.bg);    M5.Lcd.drawString(hm, 170, 42);
-    M5.Lcd.setTextSize(2); M5.Lcd.setTextColor(p.textDim, p.bg); M5.Lcd.drawString(ssl, 170, 72);
-                                                                  M5.Lcd.drawString(wdl, 170, 102);
-    M5.Lcd.setTextDatum(TL_DATUM);
-    M5.Lcd.setTextSize(1);
+    M5Cardputer.Lcd.setTextDatum(MC_DATUM);
+    M5Cardputer.Lcd.setTextSize(3); M5Cardputer.Lcd.setTextColor(p.text, p.bg);    M5Cardputer.Lcd.drawString(hm, 170, 42);
+    M5Cardputer.Lcd.setTextSize(2); M5Cardputer.Lcd.setTextColor(p.textDim, p.bg); M5Cardputer.Lcd.drawString(ssl, 170, 72);
+                                                                  M5Cardputer.Lcd.drawString(wdl, 170, 102);
+    M5Cardputer.Lcd.setTextDatum(TL_DATUM);
+    M5Cardputer.Lcd.setTextSize(1);
   }
 
   // Pet on left at 5 fps. Clear includes the overlay-particle zone above
@@ -462,18 +473,18 @@ static void drawClock() {
       // hardcode BUDDY_X_CENTER=67 / BUDDY_Y_OVERLAY=6 for particles so
       // keep portrait coords and just swap the surface — pet lands
       // upper-left of landscape, which is where we want it anyway.
-      M5.Lcd.fillRect(0, 0, 115, 90, p.bg);
-      buddyRenderTo(&M5.Lcd, activeState);
+      M5Cardputer.Lcd.fillRect(0, 0, 115, 90, p.bg);
+      buddyRenderTo(&M5Cardputer.Lcd, activeState);
     } else {
       // Full-frame GIFs paint every pixel (transparent → pal.bg), so a
       // per-tick clear just adds a visible black flash between wipe and
       // last scanline. The entry fillScreen on paintedOrient change
       // already covers the surround.
       characterSetState(activeState);
-      characterRenderTo(&M5.Lcd, 57, 45);
+      characterRenderTo(&M5Cardputer.Lcd, 57, 45);
     }
   }
-  M5.Lcd.setRotation(0);
+  M5Cardputer.Lcd.setRotation(0);
 }
 
 PersonaState derive(const TamaState& s) {
@@ -490,12 +501,7 @@ void triggerOneShot(PersonaState s, uint32_t durMs) {
 }
 
 bool checkShake() {
-  float ax, ay, az;
-  M5.Imu.getAccelData(&ax, &ay, &az);
-  float mag = sqrtf(ax*ax + ay*ay + az*az);
-  float delta = fabsf(mag - accelBaseline);
-  accelBaseline = accelBaseline * 0.95f + mag * 0.05f;
-  return delta > 0.8f;
+  return false;  // no IMU on M5Cardputer
 }
 
 
@@ -593,14 +599,12 @@ void drawInfo() {
   } else if (infoPage == 3) {
     _infoHeader(p, y, "DEVICE", infoPage);
 
-    int vBat_mV = (int)(M5.Axp.GetBatVoltage() * 1000);
-    int iBat_mA = (int)M5.Axp.GetBatCurrent();
-    int vBus_mV = (int)(M5.Axp.GetVBusVoltage() * 1000);
-    int pct = (vBat_mV - 3200) / 10;   // (v-3.2)/(4.2-3.2)*100 = (v-3.2)*100 = (mv-3200)/10
-    if (pct < 0) pct = 0; if (pct > 100) pct = 100;
-    bool usb = vBus_mV > 4000;
-    bool charging = usb && iBat_mA > 1;
-    bool full = usb && vBat_mV > 4100 && iBat_mA < 10;
+    int vBat_mV = M5Cardputer.Power.getBatteryVoltage();
+    int iBat_mA = M5Cardputer.Power.getBatteryCurrent();
+    bool usb = M5Cardputer.Power.isCharging() != m5::Power_Class::is_discharging;
+    bool charging = (M5Cardputer.Power.isCharging() == m5::Power_Class::is_charging);
+    int pct = M5Cardputer.Power.getBatteryLevel();
+    bool full = usb && pct >= 95;
 
     spr.setTextColor(p.text, p.bg);
     spr.setTextSize(2);
@@ -615,7 +619,6 @@ void drawInfo() {
     spr.setTextColor(p.textDim, p.bg);
     ln("  battery  %d.%02dV", vBat_mV/1000, (vBat_mV%1000)/10);
     ln("  current  %+dmA", iBat_mA);
-    if (usb) ln("  usb in   %d.%02dV", vBus_mV/1000, (vBus_mV%1000)/10);
     y += 8;
 
     spr.setTextColor(p.text, p.bg);
@@ -627,7 +630,7 @@ void drawInfo() {
     ln("  heap     %uKB", ESP.getFreeHeap() / 1024);
     ln("  bright   %u/4", brightLevel);
     ln("  bt       %s", settings().bt ? (dataBtActive() ? "linked" : "on") : "off");
-    ln("  temp     %dC", (int)M5.Axp.GetTempInAXP192());
+    ln("  temp     -");
 
   } else if (infoPage == 4) {
     _infoHeader(p, y, "BLUETOOTH", infoPage);
@@ -936,13 +939,9 @@ void drawHUD() {
 }
 
 void setup() {
-  M5.begin();
-  M5.Lcd.setRotation(0);
-  M5.Imu.Init();
-  M5.Beep.begin();
+  M5Cardputer.begin();
+  M5Cardputer.Display.setRotation(0);
   startBt();
-  pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, HIGH);   // off
   applyBrightness();
   lastInteractMs = millis();
   statsLoad();
@@ -986,8 +985,8 @@ void setup() {
 }
 
 void loop() {
-  M5.update();
-  M5.Beep.update();
+  M5Cardputer.update();
+  kbUpdate();
   t++;
   uint32_t now = millis();
 
@@ -1001,12 +1000,7 @@ void loop() {
 
   if ((int32_t)(now - oneShotUntil) >= 0) activeState = baseState;
 
-  // LED: pulse on attention, otherwise off
-  if (activeState == P_ATTENTION && settings().led) {
-    digitalWrite(LED_PIN, (now / 400) % 2 ? LOW : HIGH);
-  } else {
-    digitalWrite(LED_PIN, HIGH);
-  }
+  // LED not available on M5Cardputer
 
   // shake → dizzy + force scenario advance
   if (now - lastShakeCheck > 50) {
@@ -1043,26 +1037,27 @@ void loop() {
   // Button-press wake. Track which button woke the screen so its full
   // press cycle (including long-press) is swallowed — you don't want
   // BtnA-to-wake to also cycle displayMode or open the menu.
-  if (M5.BtnA.isPressed() || M5.BtnB.isPressed()) {
+  if (btnAIsPressed() || btnBIsPressed() || M5Cardputer.Keyboard.isPressed() > 0) {
     if (screenOff) {
-      if (M5.BtnA.isPressed()) swallowBtnA = true;
-      if (M5.BtnB.isPressed()) swallowBtnB = true;
+      if (btnAIsPressed()) swallowBtnA = true;
+      if (btnBIsPressed()) swallowBtnB = true;
     }
     wake();
   }
 
   // AXP power button (left side): short-press toggles screen off.
   // Long-press (6s) still powers off the device via AXP hardware.
-  if (M5.Axp.GetBtnPress() == 0x02) {
+  if (M5Cardputer.Keyboard.isKeyPressed(KEY_BACKSPACE) && M5Cardputer.Keyboard.isKeyPressed(KEY_FN)) {
+    // Fn+Backspace as screen toggle (M5Cardputer has no dedicated power btn)
     if (screenOff) {
       wake();
     } else {
-      M5.Axp.SetLDO2(false);
+      M5Cardputer.Display.setBrightness(0);
       screenOff = true;
     }
   }
 
-  if (M5.BtnA.pressedFor(600) && !btnALong && !swallowBtnA) {
+  if (btnAPressedFor(600) && !btnALong && !swallowBtnA) {
     btnALong = true;
     beep(800, 60);
     if (resetOpen) { resetOpen = false; }
@@ -1074,7 +1069,7 @@ void loop() {
     }
     Serial.println(menuOpen ? "menu open" : "menu close");
   }
-  if (M5.BtnA.wasReleased()) {
+  if (btnAWasReleased()) {
     if (!btnALong && !swallowBtnA) {
       if (inPrompt) {
         char cmd[96];
@@ -1106,7 +1101,7 @@ void loop() {
   }
 
   // BtnB: pet → heart
-  if (M5.BtnB.wasPressed()) {
+  if (btnBWasPressed()) {
     if (swallowBtnB) { swallowBtnB = false; }
     else
     if (inPrompt) {
@@ -1243,7 +1238,7 @@ void loop() {
   if (!napping && faceDownFrames >= 15) {
     napping = true;
     napStartMs = now;
-    M5.Axp.ScreenBreath(8);
+    M5Cardputer.Display.setBrightness(20);
     dimmed = true;
   } else if (napping && faceDownFrames <= -8) {
     napping = false;
@@ -1257,7 +1252,7 @@ void loop() {
   // No auto-off on USB power — clock face wants to stay visible while charging.
   if (!screenOff && !inPrompt && !_onUsb
       && millis() - lastInteractMs > SCREEN_OFF_MS) {
-    M5.Axp.SetLDO2(false);
+    M5Cardputer.Display.setBrightness(0);
     screenOff = true;
   }
 

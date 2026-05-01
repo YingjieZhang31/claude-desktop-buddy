@@ -1,5 +1,9 @@
 #pragma once
 #include <stdint.h>
+#include <M5GFX.h>
+
+using TFT_eSPI = lgfx::v1::LovyanGFX;
+using TFT_eSprite = lgfx::v1::LGFX_Sprite;
 
 struct Palette {
   uint16_t body, bg, text, textDim, ink;
@@ -24,7 +28,6 @@ void characterClose();   // close GIF + clear loaded flag; FS stays mounted   //
 // header strip; off renders full-size centered in the upper home area.
 // Adaptive to actual canvas height — no padding required in source art.
 void characterSetPeek(bool peek);
-class TFT_eSPI;
 void characterRenderTo(TFT_eSPI* tgt, int cx, int cy);
 
 const Palette& characterPalette();

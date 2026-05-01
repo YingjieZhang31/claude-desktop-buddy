@@ -1,6 +1,6 @@
 #include "../buddy.h"
 #include "../buddy_common.h"
-#include <M5StickCPlus.h>
+#include <M5Cardputer.h>
 #include <string.h>
 
 extern TFT_eSprite spr;
@@ -13,10 +13,10 @@ static void doSleep(uint32_t t) {
   static const char* const BREATHE[5] = { "            ", "    __      ", "   /  \\__   ", "  (  --  )  ", "   `~~~~`   " };
   static const char* const SNORE[5]   = { "    o O .   ", "    __      ", "   /  \\__   ", "  (  --  )  ", "   `~~~~`   " };
   static const char* const PEEK[5]    = { "            ", "    _o      ", "   /  \\__   ", "  (  --  )  ", "   `~~~~`   " };
-  static const char* const SHIFT[5]   = { "            ", "      __    ", "   __/  \\   ", "  (  zz  )  ", "   `~~~~`   " };
+  static const char* const SHUFFLE[5] = { "            ", "      __    ", "   __/  \\   ", "  (  zz  )  ", "   `~~~~`   " };
   static const char* const HONK_DR[5] = { "    HnK..   ", "    __      ", "   /  \\__   ", "  (  zZ  )  ", "   `~~~~`   " };
 
-  const char* const* P[6] = { TUCK, BREATHE, SNORE, PEEK, SHIFT, HONK_DR };
+  const char* const* P[6] = { TUCK, BREATHE, SNORE, PEEK, SHUFFLE, HONK_DR };
   static const uint8_t SEQ[] = {
     0,1,0,1,0,1,2,1,
     0,1,0,3,
